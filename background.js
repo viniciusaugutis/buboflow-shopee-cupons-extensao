@@ -7,7 +7,7 @@ import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
  * 1. No horário da agenda (config.js), recarrega a aba de cupons (ou abre uma, fixada).
  * 2. O content script repassa CADA lote de cupons que a página carrega.
  * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s); página sem nenhum
- *    lote em 45 s fica "sem cupons" e a coleta segue.
+ *    lote em 15 s fica "sem cupons" e a coleta segue.
  * 4. Pausa de 3–7 s e abre a próxima página (config.js → PAGES) na mesma aba: Cupons,
  *    Super Ofertas e Espaço Tecnologia. Repete 3 e 4 até a última.
  * 5. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
@@ -31,8 +31,12 @@ const PAGE_TIMEOUT_ALARM = 'coleta-timeout';
 const MORE_BATCHES_IDLE_MS = 5_000;
 /** …ou este limite total depois do 1º lote. */
 const MORE_BATCHES_MAX_MS = 25_000;
-/** Página sem nenhum lote em 45 s = sem cupons (segue para a próxima). */
-const PAGE_TIMEOUT_MS = 45_000;
+/**
+ * Página sem nenhum lote em 15 s = sem cupons (segue para a próxima). A Shopee manda o 1º lote
+ * poucos segundos depois de abrir a página. O alarme de reserva do Chrome tem mínimo de 30 s,
+ * então quem conta os 15 s é o timer em memória (a extensão fica acordada durante a coleta).
+ */
+const PAGE_TIMEOUT_MS = 15_000;
 /** Pausa entre uma página e a próxima (como quem navega). */
 const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
