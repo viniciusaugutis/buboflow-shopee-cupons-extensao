@@ -16,6 +16,12 @@ import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
  *    envia tudo de uma vez para o Buboflow (timeout de 20 s).
  *
  * Coleta que falha NÃO envia nada: o backend só altera os cupons que vêm no lote.
+ *
+ * Página sem nenhum cupom não trava a coleta: o Chrome suspende o service worker depois de
+ * ~30 s sem eventos (e a página sem cupons não manda nenhum), então durante a coleta ele é
+ * mantido acordado (keepalive); o tempo da página é contado em memória e por alarme; e a coleta
+ * tem um limite total — passou dele, envia o que já tiver. Coleta perdida (o Chrome suspendeu
+ * mesmo assim) é encerrada ao acordar, para o painel não ficar em "Coletando…" para sempre.
  */
 
 const TAG = '[bubo-cupons][bg]';
@@ -30,6 +36,11 @@ const PAGE_TIMEOUT_MS = 45_000;
 /** Pausa entre uma página e a próxima (como quem navega). */
 const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
+/** Limite total da coleta (3 páginas no pior caso ≈ 4 min): passou, envia o que já tiver. */
+const RUN_MAX_MS = 4.5 * 60_000;
+const RUN_MAX_ALARM = 'coleta-limite';
+/** Chamada à API do Chrome a cada 20 s: mantém o service worker acordado durante a coleta. */
+const KEEPALIVE_MS = 20_000;
 const CAPTCHA_URL = /\/verify\/|captcha|\/buyer\/login|\/login\?/i;
 /** Histórico de coletas (painel): guarda os últimos 3 dias, no máximo 1000 coletas. */
 const HISTORY_KEY = 'history';
@@ -47,6 +58,25 @@ chrome.runtime.onStartup.addListener(scheduleNext);
 chrome.alarms.get(ALARM_NAME).then((a) => {
   if (!a) scheduleNext();
 });
+// Acordou com uma coleta "em andamento" que não está na memória: ela se perdeu (o Chrome
+// suspendeu a extensão no meio). Encerra, senão o painel fica em "Coletando…" para sempre.
+recoverLostRun();
+
+async function recoverLostRun() {
+  if (run) return;
+  const { status } = await chrome.storage.local.get('status');
+  if (!status?.running || run) return; // `run`: uma coleta nova começou enquanto lia
+  await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
+  await chrome.alarms.clear(RUN_MAX_ALARM);
+  await setStatus({
+    running: false,
+    progress: '',
+    lastStatus: 'ERROR',
+    lastResult: `coleta interrompida (${status.progress || 'sem progresso'}): o Chrome suspendeu a extensão; a próxima roda no horário`,
+    lastStatusAt: new Date().toISOString(),
+  });
+  console.warn(TAG, 'coleta perdida encerrada', status.progress);
+}
 
 async function scheduleNext() {
   const when = nextRunAt();
@@ -60,10 +90,37 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await scheduleNext(); // agenda a próxima antes: uma coleta que falhe não para a agenda
     runCollection('agendada');
   }
-  if (alarm.name === PAGE_TIMEOUT_ALARM && run && !currentPage()?.batches) {
-    finishPage();
+  if (alarm.name === PAGE_TIMEOUT_ALARM) {
+    if (!run) return recoverLostRun();
+    if (!currentPage()?.batches) finishPage();
+  }
+  if (alarm.name === RUN_MAX_ALARM) {
+    if (!run) return recoverLostRun();
+    report(`passou de ${RUN_MAX_MS / 60_000} min: enviando o que já foi coletado`);
+    finalizeBatches();
   }
 });
+
+let keepAlive = null;
+function startKeepAlive() {
+  clearInterval(keepAlive);
+  keepAlive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), KEEPALIVE_MS);
+}
+function stopKeepAlive() {
+  clearInterval(keepAlive);
+  keepAlive = null;
+}
+
+/** Tempo da página: em memória (preciso) e por alarme (se o service worker reiniciar). */
+async function startPageTimeout() {
+  clearTimeout(run.pageTimer);
+  const current = run;
+  const pageIndex = run.pageIndex;
+  run.pageTimer = setTimeout(() => {
+    if (run === current && run.pageIndex === pageIndex && !currentPage()?.batches) finishPage();
+  }, PAGE_TIMEOUT_MS);
+  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
+}
 
 // ------------------------------------------------------------------ coleta
 
@@ -73,6 +130,8 @@ async function runCollection(trigger) {
     return { ok: false, reason: 'running' };
   }
   run = newRun(trigger);
+  startKeepAlive();
+  await chrome.alarms.create(RUN_MAX_ALARM, { when: Date.now() + RUN_MAX_MS });
   try {
     const tabs = await chrome.tabs.query({ url: COUPONS_URL + '*' });
     if (tabs.length) {
@@ -96,7 +155,7 @@ async function runCollection(trigger) {
     return { ok: false, reason: 'tab' };
   }
   await chrome.storage.local.set({ collectorTabId: run.tabId });
-  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
+  await startPageTimeout();
   await setStatus({ lastRunAt: new Date().toISOString(), lastTrigger: trigger, running: true });
   report(`coleta ${trigger}: carregando ${PAGES[0].label}…`);
   return { ok: true };
@@ -130,6 +189,8 @@ function newRun(trigger) {
     pagePayloads: PAGES.map(() => []),
     firstAt: 0,
     timer: null,
+    pageTimer: null,
+    finalizing: false,
     rawCount: null,
     coupons: [],
     ignored: [],
@@ -140,7 +201,7 @@ function newRun(trigger) {
 /** Cada lote que a página carregou (content.js). */
 function onBatch(payload, tabId, pageUrl, endpoint) {
   // Fora de uma coleta (a Shopee rebusca sozinha) ou lote atrasado de outra página: ignora.
-  if (!run || tabId !== run.tabId || !isCurrentPageUrl(pageUrl)) return;
+  if (!run || run.finalizing || tabId !== run.tabId || !isCurrentPageUrl(pageUrl)) return;
   const now = Date.now();
   const page = currentPage();
   run.batches.push(payload);
@@ -157,8 +218,9 @@ function onBatch(payload, tabId, pageUrl, endpoint) {
 
 /** Terminou a página atual: abre a próxima (depois de uma pausa) ou fecha a coleta. */
 async function finishPage() {
-  if (!run) return;
+  if (!run || run.finalizing) return;
   clearTimeout(run.timer);
+  clearTimeout(run.pageTimer);
   await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
   const done = currentPage();
   if (done && !done.batches) report(`${done.label}: nenhum cupom carregado em ${PAGE_TIMEOUT_MS / 1000} s`);
@@ -167,7 +229,7 @@ async function finishPage() {
   const current = run;
   const [min, max] = BETWEEN_PAGES_MS;
   await new Promise((r) => setTimeout(r, min + Math.random() * (max - min)));
-  if (run !== current) return; // a coleta acabou na pausa (ex.: captcha)
+  if (run !== current || run.finalizing) return; // a coleta acabou na pausa (ex.: captcha)
   run.pageIndex++;
   run.firstAt = 0;
   const next = currentPage();
@@ -176,7 +238,7 @@ async function finishPage() {
   } catch (e) {
     return finish('ERROR', `não abriu ${next.label}: ${e.message}`);
   }
-  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
+  await startPageTimeout();
   report(`carregando ${next.label}…`);
 }
 
@@ -188,7 +250,11 @@ function pagesSummary(r) {
 }
 
 async function finalizeBatches() {
-  if (!run) return;
+  // Uma vez só (fim normal e limite total podem chegar juntos); lotes depois disso não contam.
+  if (!run || run.finalizing) return;
+  run.finalizing = true;
+  clearTimeout(run.timer);
+  clearTimeout(run.pageTimer);
   const payloads = run.batches.filter((p) => p && typeof p === 'object');
   if (!payloads.length) {
     return finish('TIMEOUT', `nenhuma página devolveu cupons (${pagesSummary(run)})`);
@@ -248,8 +314,13 @@ async function finalizeBatches() {
 
 async function finish(status, message, extra = {}) {
   const finished = run;
-  if (run) clearTimeout(run.timer);
+  if (run) {
+    clearTimeout(run.timer);
+    clearTimeout(run.pageTimer);
+  }
   run = null;
+  stopKeepAlive();
+  await chrome.alarms.clear(RUN_MAX_ALARM);
   if (finished) await saveHistory(finished, status, message).catch((e) => console.warn(TAG, 'histórico', e));
   await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
   const now = new Date().toISOString();
