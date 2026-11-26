@@ -1,0 +1,277 @@
+import { COUPONS_URL, getConfig, nextRunAt } from './config.js';
+import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
+
+/**
+ * Mesmo fluxo do buboflow-shopee-cupons, só que no Chrome da pessoa (sessão e IP de casa):
+ *
+ * 1. No horário da agenda (config.js), recarrega a aba de cupons (ou abre uma, fixada).
+ * 2. O content script repassa CADA lote de get_vouchers_by_collections que a página carrega.
+ * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s) e junta tudo.
+ * 4. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
+ *    BLOQUEIO e nada é enviado. Página caiu em /verify/ ou login = CAPTCHA (resolva na aba).
+ * 5. Filtra com as mesmas regras (parser.js) e envia para o Buboflow (timeout de 20 s).
+ *
+ * Coleta que falha NÃO envia nada: o backend só altera os cupons que vêm no lote.
+ */
+
+const TAG = '[bubo-cupons][bg]';
+const ALARM_NAME = 'coletar-cupons';
+const RUN_TIMEOUT_ALARM = 'coleta-timeout';
+/** Depois do 1º lote: para quando ficar este tempo sem lote novo… */
+const MORE_BATCHES_IDLE_MS = 5_000;
+/** …ou este limite total depois do 1º lote. */
+const MORE_BATCHES_MAX_MS = 25_000;
+/** Sem nenhum lote em 60 s = TIMEOUT (a página não carregou os cupons). */
+const RUN_TIMEOUT_MS = 60_000;
+const POST_TIMEOUT_MS = 20_000;
+const CAPTCHA_URL = /\/verify\/|captcha|\/buyer\/login|\/login\?/i;
+/** Histórico de coletas (painel): guarda os últimos 3 dias, no máximo 1000 coletas. */
+const HISTORY_KEY = 'history';
+const HISTORY_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+const HISTORY_MAX = 1000;
+
+/** Coleta em andamento (memória do service worker). */
+let run = null;
+
+// ------------------------------------------------------------------ agenda
+
+chrome.runtime.onInstalled.addListener(scheduleNext);
+chrome.runtime.onStartup.addListener(scheduleNext);
+// Service worker acordou sem alarme (ex.: extensão recarregada): reagenda.
+chrome.alarms.get(ALARM_NAME).then((a) => {
+  if (!a) scheduleNext();
+});
+
+async function scheduleNext() {
+  const when = nextRunAt();
+  await chrome.alarms.create(ALARM_NAME, { when });
+  await setStatus({ nextRunAt: new Date(when).toISOString() });
+  console.debug(TAG, 'próxima coleta', new Date(when).toLocaleString('pt-BR'));
+}
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === ALARM_NAME) {
+    await scheduleNext(); // agenda a próxima antes: uma coleta que falhe não para a agenda
+    runCollection('agendada');
+  }
+  if (alarm.name === RUN_TIMEOUT_ALARM && run && !run.batches.length) {
+    finish('TIMEOUT', 'a página não devolveu os cupons em 60 s');
+  }
+});
+
+// ------------------------------------------------------------------ coleta
+
+async function runCollection(trigger) {
+  if (run) {
+    console.debug(TAG, `coleta ${trigger} ignorada: já tem uma em andamento`);
+    return { ok: false, reason: 'running' };
+  }
+  run = newRun(trigger);
+  try {
+    const tabs = await chrome.tabs.query({ url: COUPONS_URL + '*' });
+    if (tabs.length) {
+      // Aba já nos cupons: só recarrega, como quem deixou a aba aberta e atualiza.
+      run.tabId = tabs[0].id;
+      await chrome.tabs.reload(run.tabId);
+    } else {
+      // Aba nossa parada em captcha/login/outra página da Shopee: volta para os cupons nela.
+      const { collectorTabId } = await chrome.storage.local.get('collectorTabId');
+      const existing = collectorTabId ? await chrome.tabs.get(collectorTabId).catch(() => null) : null;
+      if (existing) {
+        run.tabId = existing.id;
+        await chrome.tabs.update(run.tabId, { url: COUPONS_URL });
+      } else {
+        const tab = await chrome.tabs.create({ url: COUPONS_URL, active: false, pinned: true });
+        run.tabId = tab.id;
+      }
+    }
+  } catch (e) {
+    await finish('ERROR', `não abriu a aba da Shopee: ${e.message}`);
+    return { ok: false, reason: 'tab' };
+  }
+  await chrome.storage.local.set({ collectorTabId: run.tabId });
+  await chrome.alarms.create(RUN_TIMEOUT_ALARM, { when: Date.now() + RUN_TIMEOUT_MS });
+  await setStatus({ lastRunAt: new Date().toISOString(), lastTrigger: trigger, running: true });
+  report(`coleta ${trigger}: carregando a página de cupons…`);
+  return { ok: true };
+}
+
+function newRun(trigger) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    trigger,
+    tabId: null,
+    startedAt: Date.now(),
+    batches: [],
+    firstAt: 0,
+    timer: null,
+    rawCount: null,
+    coupons: [],
+    ignored: [],
+    summary: null,
+  };
+}
+
+/** Cada lote que a página carregou (content.js). */
+function onBatch(payload, tabId) {
+  if (!run || tabId !== run.tabId) return; // fora de uma coleta (a Shopee rebusca sozinha): ignora
+  const now = Date.now();
+  run.batches.push(payload);
+  if (!run.firstAt) run.firstAt = now;
+  report(`${run.batches.length} lote(s) de cupons recebido(s)…`);
+  clearTimeout(run.timer);
+  const wait = Math.min(MORE_BATCHES_IDLE_MS, Math.max(0, MORE_BATCHES_MAX_MS - (now - run.firstAt)));
+  run.timer = setTimeout(finalizeBatches, wait);
+}
+
+async function finalizeBatches() {
+  if (!run) return;
+  const payloads = run.batches.filter((p) => p && typeof p === 'object');
+  // Um lote recusado (anti-bot) com outro bom: fica com os bons; todos recusados = bloqueio.
+  // A Shopee responde 200 mas com `error` (ex.: 90309999): não é "0 cupons", é bloqueio.
+  const ok = payloads.filter((p) => !p?.error);
+  if (!ok.length) {
+    return finish('BLOCKED', `a Shopee recusou a chamada (error ${payloads[0]?.error ?? '?'})`);
+  }
+  const merged = { data: ok.flatMap((p) => (Array.isArray(p?.data) ? p.data : [])) };
+  await chrome.storage.local.set({
+    lastRawVouchers: { at: new Date().toISOString(), batches: payloads.length, payload: merged },
+  });
+  const rawCount = countRawVouchers(merged);
+  const { coupons, ignored } = analyzeVouchersResponse(merged);
+  await chrome.storage.local.set({ lastCoupons: coupons, lastIgnored: ignored });
+  Object.assign(run, { rawCount, coupons, ignored });
+
+  if (!coupons.length) {
+    return finish('OK', `nenhum cupom no escopo (${rawCount} na Shopee)`, { lastSentCount: 0 });
+  }
+  const sent = await sendToBackend(coupons);
+  if (!sent.ok) return finish('SEND_ERROR', sent.error);
+  const s = sent.body || {};
+  run.summary = s;
+  return finish(
+    'OK',
+    `enviados ${coupons.length} de ${rawCount}: novos ${s.created ?? 0}, atualizados ${
+      (s.updated ?? 0) + (s.reactivated ?? 0)
+    }, expirados ${s.expired ?? 0}, ignorados ${s.skipped ?? 0}`,
+    { lastSentCount: coupons.length },
+  );
+}
+
+async function finish(status, message, extra = {}) {
+  const finished = run;
+  if (run) clearTimeout(run.timer);
+  run = null;
+  if (finished) await saveHistory(finished, status, message).catch((e) => console.warn(TAG, 'histórico', e));
+  await chrome.alarms.clear(RUN_TIMEOUT_ALARM);
+  const now = new Date().toISOString();
+  await setStatus({
+    running: false,
+    progress: '',
+    lastStatus: status,
+    lastResult: message,
+    lastStatusAt: now,
+    ...(status === 'OK' ? { lastSuccessAt: now } : {}),
+    ...extra,
+  });
+  // Selo no ícone: "!" quando precisa da pessoa (captcha/bloqueio), "x" outros erros.
+  const badge = status === 'OK' ? '' : status === 'CAPTCHA' || status === 'BLOCKED' ? '!' : 'x';
+  await chrome.action.setBadgeText({ text: badge });
+  if (badge) await chrome.action.setBadgeBackgroundColor({ color: badge === '!' ? '#d93025' : '#f29900' });
+  console.debug(TAG, status, message);
+}
+
+/** Uma linha do histórico (mesmos campos do painel do buboflow-shopee-cupons). */
+async function saveHistory(r, status, message) {
+  const s = r.summary || {};
+  const entry = {
+    id: r.id,
+    trigger: r.trigger,
+    startedAt: new Date(r.startedAt).toISOString(),
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - r.startedAt,
+    status,
+    message,
+    batches: r.batches.length,
+    rawCount: r.rawCount,
+    couponsCount: r.rawCount == null ? null : r.coupons.length,
+    created: r.summary ? s.created ?? 0 : null,
+    updated: r.summary ? (s.updated ?? 0) + (s.reactivated ?? 0) : null,
+    expired: r.summary ? s.expired ?? 0 : null,
+    skipped: r.summary ? s.skipped ?? 0 : null,
+    // Cupons só de coleta que leu a página (OK ou falha no envio), como no servidor.
+    coupons: status === 'OK' || status === 'SEND_ERROR' ? r.coupons : [],
+    ignored: status === 'OK' || status === 'SEND_ERROR' ? r.ignored : [],
+  };
+  const { [HISTORY_KEY]: list = [] } = await chrome.storage.local.get(HISTORY_KEY);
+  const cutoff = Date.now() - HISTORY_RETENTION_MS;
+  const next = [entry, ...list.filter((h) => Date.parse(h.startedAt) >= cutoff)].slice(0, HISTORY_MAX);
+  await chrome.storage.local.set({ [HISTORY_KEY]: next });
+}
+
+// Página da coleta caiu em captcha/login: avisa (a pessoa resolve na própria aba).
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!run || tabId !== run.tabId || !changeInfo.url) return;
+  if (CAPTCHA_URL.test(changeInfo.url)) {
+    finish('CAPTCHA', 'a Shopee pediu captcha/login: resolva na aba da Shopee e clique em "Coletar agora"');
+  }
+});
+
+// ------------------------------------------------------------------ envio
+
+async function sendToBackend(coupons) {
+  const config = await getConfig();
+  if (!config.siteToken) return { ok: false, error: 'token não configurado (abra o popup)' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
+  try {
+    const res = await fetch(config.backendUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-site-token': config.siteToken },
+      body: JSON.stringify({ coupons }),
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: `API do Buboflow respondeu ${res.status}: ${JSON.stringify(body).slice(0, 200)}` };
+    }
+    return { ok: true, body };
+  } catch (e) {
+    const error =
+      e.name === 'AbortError' ? `API do Buboflow não respondeu em ${POST_TIMEOUT_MS / 1000}s` : `falha de rede: ${e.message}`;
+    return { ok: false, error };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ------------------------------------------------------------------ mensagens
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'voucher-batch') {
+    onBatch(msg.payload, sender.tab?.id);
+    return;
+  }
+  if (msg?.type === 'collect-status') {
+    if (run) report(msg.text);
+    return;
+  }
+  if (msg?.type === 'run-now') {
+    runCollection('manual').then(sendResponse);
+    return true;
+  }
+  if (msg?.type === 'clear-history') {
+    chrome.storage.local.set({ [HISTORY_KEY]: [] }).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+});
+
+function report(text) {
+  console.debug(TAG, text);
+  setStatus({ progress: text }).catch(() => {});
+}
+
+async function setStatus(patch) {
+  const { status } = await chrome.storage.local.get('status');
+  await chrome.storage.local.set({ status: { ...(status || {}), ...patch } });
+}

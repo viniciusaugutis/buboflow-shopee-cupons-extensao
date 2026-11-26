@@ -1,0 +1,62 @@
+# Buboflow — Coletor de Cupons Shopee (extensão Chrome)
+
+Extensão MV3 que lê os cupons da página de cupons da Shopee usando a **sessão já logada no
+navegador** (IP e Chrome de verdade) e envia para a API do Buboflow
+(`POST /public/coupons/automatic/bulk`, autenticada por `x-site-token`).
+
+Mesmas regras do `buboflow-shopee-cupons` (coletor de servidor): ao mudar uma, mude a outra.
+
+## Agenda
+
+Horário de Brasília, **de 5 em 5 minutos a partir do minuto 1** (:01, :06, :11, :16…). Isso já
+inclui os horários em que a Shopee costuma soltar cupons: 00:01, 09:01, 12:01, 16:01 e 20:01.
+Fica em `config.js` (`EVERY_MINUTES` / `FIRST_MINUTE`).
+
+## Como funciona
+
+- `background.js`: no horário da agenda recarrega a aba de cupons (ou abre uma, fixada). Junta
+  **todos os lotes** de cupons que a página carregar (para após 5 s sem lote novo, no máximo
+  25 s depois do 1º), aplica as regras e envia ao Buboflow (timeout de 20 s).
+  - Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
+    **bloqueio** e nada é enviado.
+  - Aba caiu em `/verify/` ou login = **captcha**: o ícone mostra "!" e a coleta não envia.
+  - Coleta que falha **não envia nada** (o backend só altera os cupons que vêm no lote).
+- `parser.js`: regras de filtro (cópia de `src/shopee/voucher.parser.ts` do servidor).
+- `interceptor.js` (MAIN world): observa as chamadas de cupons que a própria página faz e
+  força as grades a carregarem mesmo com a aba em segundo plano. Não faz requisição própria.
+- `content.js` (ISOLATED world): repassa cada lote ao background e rola a página um pouco.
+- `popup.html/js`: URL do backend, token, status da última coleta, próxima coleta,
+  "Coletar agora" e o botão do painel.
+- `dashboard.html/js` (painel, aberto pelo popup): mesmo layout do painel do servidor —
+  situação, últimas 24h, **cupons na vitrine** (da última coleta OK) e o **histórico** das
+  coletas dos últimos 3 dias; clicando numa linha, os **cupons capturados** e os **ignorados
+  com o motivo**. O histórico fica em `chrome.storage.local` (`history`), no máximo 1000 coletas.
+
+## Regras de captura (iguais ao servidor)
+
+- **Mantém:** desconto direto de todas as lojas, lojas oficiais e das categorias
+  Tecnologia (`TECH`), Automóveis e Motocicletas (`AUTO`) e Moda (`FASHION`).
+- **Ignora:** cashback/moedas, FULL (estoque na Shopee), Nubank/canal exclusivo, ShopeePay,
+  "produtos selecionados", gift cards e outras categorias.
+- **Esgotado (`EXPIRED`):** `fully_redeemed`, desativado, vencido ou **uso ≥ 99%**.
+- `externalId` = `promotion_id`.
+
+O último payload cru fica em `chrome.storage` (`lastRawVouchers`), e os cupons enviados e os
+ignorados (com o motivo) em `lastCoupons` / `lastIgnored`.
+
+## Instalar (modo desenvolvedor)
+
+1. `chrome://extensions` → ligue "Modo do desenvolvedor".
+2. "Carregar sem compactação" → selecione esta pasta. (Já instalada? Clique em ↻ "Recarregar".)
+3. Abra o popup e preencha **URL do backend** e **Token** (mesmo valor de
+   `BUBOFLOW_SITE_TOKEN` no backend). Salve.
+4. Faça login em `https://shopee.com.br` neste Chrome.
+5. Clique em "Coletar agora" para o primeiro teste. A extensão abre uma aba fixada da página de
+   cupons e reaproveita ela nas próximas coletas.
+
+## Rodar 24/7
+
+A extensão só coleta com o Chrome aberto e logado. Use uma máquina sempre ligada, com o Chrome
+abrindo no boot e a suspensão desligada. **Não rode junto com o coletor do servidor na mesma
+conta da Shopee** (`COLLECT_ENABLED=false` lá): os dois juntos dobram os acessos e aumentam o
+risco de captcha.
