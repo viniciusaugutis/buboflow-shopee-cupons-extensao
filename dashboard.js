@@ -128,6 +128,7 @@ function detailRow(run) {
     ? el('ul', { class: 'list' }, ...coupons.map((c) => el('li', {},
         `${discount(c)} · mín. ${money(c.minimumValue)} · ${CATEGORY[c.category] || c.category}`,
         c.isOfficialStore ? ' · oficial' : '', c.status === 'EXPIRED' ? ' · esgotado' : '',
+        c.pages && c.pages.length ? ` · ${c.pages.join(', ')}` : '',
         el('span', { class: 'muted' }, ` · ${c.externalId}`))))
     : el('div', { class: 'muted', style: 'margin:6px 0 12px' }, readPage ? 'Nenhum cupom no escopo nesta coleta.' : 'A coleta não chegou a ler os cupons.');
   const ignoredList = ignored.length
@@ -135,12 +136,19 @@ function detailRow(run) {
         el('strong', {}, c.title || '(sem título)'), ` · ${c.discount}`,
         c.minimumValue ? ` · mín. ${money(c.minimumValue)}` : '',
         c.isOfficialStore ? ' · oficial' : '', c.soldOut ? ' · esgotado' : '',
+        c.pages && c.pages.length ? ` · ${c.pages.join(', ')}` : '',
         c.labels && c.labels.length ? ` · rótulos: ${c.labels.join(', ')}` : '',
         el('span', { class: 'pill warn', style: 'margin-left:6px' }, c.reason))))
     : el('div', { class: 'muted' }, readPage ? 'Nenhum cupom ignorado.' : 'A coleta não chegou a ler os cupons.');
   return el('tr', { class: 'detail' }, el('td', { colspan: 10 },
     el('div', { class: 'muted', style: 'margin-bottom:8px' },
-      `Lotes recebidos da página: ${num(run.batches)} · terminou ${fmtDate(run.finishedAt)}`),
+      `Lotes recebidos: ${num(run.batches)} · terminou ${fmtDate(run.finishedAt)}`),
+    run.pages && run.pages.length
+      ? el('ul', { class: 'list', style: 'margin:0 0 10px' }, ...run.pages.map((p) => el('li', {},
+          el('strong', {}, p.label), ': ',
+          p.batches ? `${p.batches} lote(s)` : 'nenhum cupom carregado',
+          p.endpoints && p.endpoints.length ? el('span', { class: 'muted' }, ` · ${p.endpoints.join(', ')}`) : '')))
+      : '',
     el('strong', {}, `Cupons capturados (${coupons.length})`), list,
     el('strong', {}, `Cupons ignorados (${ignored.length})`), ignoredList));
 }

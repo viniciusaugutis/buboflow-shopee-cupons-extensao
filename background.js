@@ -1,28 +1,34 @@
-import { COUPONS_URL, getConfig, nextRunAt } from './config.js';
+import { COUPONS_URL, PAGES, getConfig, nextRunAt } from './config.js';
 import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
 
 /**
  * Mesmo fluxo do buboflow-shopee-cupons, só que no Chrome da pessoa (sessão e IP de casa):
  *
  * 1. No horário da agenda (config.js), recarrega a aba de cupons (ou abre uma, fixada).
- * 2. O content script repassa CADA lote de get_vouchers_by_collections que a página carrega.
- * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s) e junta tudo.
- * 4. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
+ * 2. O content script repassa CADA lote de cupons que a página carrega.
+ * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s); página sem nenhum
+ *    lote em 45 s fica "sem cupons" e a coleta segue.
+ * 4. Pausa de 3–7 s e abre a próxima página (config.js → PAGES) na mesma aba: Cupons,
+ *    Super Ofertas e Espaço Tecnologia. Repete 3 e 4 até a última.
+ * 5. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
  *    BLOQUEIO e nada é enviado. Página caiu em /verify/ ou login = CAPTCHA (resolva na aba).
- * 5. Filtra com as mesmas regras (parser.js) e envia para o Buboflow (timeout de 20 s).
+ * 6. Junta os cupons das páginas (sem repetir), filtra com as mesmas regras (parser.js) e
+ *    envia tudo de uma vez para o Buboflow (timeout de 20 s).
  *
  * Coleta que falha NÃO envia nada: o backend só altera os cupons que vêm no lote.
  */
 
 const TAG = '[bubo-cupons][bg]';
 const ALARM_NAME = 'coletar-cupons';
-const RUN_TIMEOUT_ALARM = 'coleta-timeout';
+const PAGE_TIMEOUT_ALARM = 'coleta-timeout';
 /** Depois do 1º lote: para quando ficar este tempo sem lote novo… */
 const MORE_BATCHES_IDLE_MS = 5_000;
 /** …ou este limite total depois do 1º lote. */
 const MORE_BATCHES_MAX_MS = 25_000;
-/** Sem nenhum lote em 60 s = TIMEOUT (a página não carregou os cupons). */
-const RUN_TIMEOUT_MS = 60_000;
+/** Página sem nenhum lote em 45 s = sem cupons (segue para a próxima). */
+const PAGE_TIMEOUT_MS = 45_000;
+/** Pausa entre uma página e a próxima (como quem navega). */
+const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
 const CAPTCHA_URL = /\/verify\/|captcha|\/buyer\/login|\/login\?/i;
 /** Histórico de coletas (painel): guarda os últimos 3 dias, no máximo 1000 coletas. */
@@ -54,8 +60,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await scheduleNext(); // agenda a próxima antes: uma coleta que falhe não para a agenda
     runCollection('agendada');
   }
-  if (alarm.name === RUN_TIMEOUT_ALARM && run && !run.batches.length) {
-    finish('TIMEOUT', 'a página não devolveu os cupons em 60 s');
+  if (alarm.name === PAGE_TIMEOUT_ALARM && run && !currentPage()?.batches) {
+    finishPage();
   }
 });
 
@@ -90,10 +96,25 @@ async function runCollection(trigger) {
     return { ok: false, reason: 'tab' };
   }
   await chrome.storage.local.set({ collectorTabId: run.tabId });
-  await chrome.alarms.create(RUN_TIMEOUT_ALARM, { when: Date.now() + RUN_TIMEOUT_MS });
+  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
   await setStatus({ lastRunAt: new Date().toISOString(), lastTrigger: trigger, running: true });
-  report(`coleta ${trigger}: carregando a página de cupons…`);
+  report(`coleta ${trigger}: carregando ${PAGES[0].label}…`);
   return { ok: true };
+}
+
+function currentPage() {
+  return run?.pages[run.pageIndex];
+}
+
+/** URL da aba é da página em andamento? (lote atrasado da página anterior não conta) */
+function isCurrentPageUrl(pageUrl) {
+  const page = currentPage();
+  if (!page || !pageUrl) return false;
+  try {
+    return new URL(pageUrl).pathname.replace(/\/+$/, '') === new URL(page.url).pathname.replace(/\/+$/, '');
+  } catch {
+    return false;
+  }
 }
 
 function newRun(trigger) {
@@ -103,6 +124,10 @@ function newRun(trigger) {
     tabId: null,
     startedAt: Date.now(),
     batches: [],
+    // Uma por página de config.js → PAGES: lotes recebidos e as chamadas que trouxeram cupons.
+    pages: PAGES.map((p) => ({ ...p, batches: 0, endpoints: [] })),
+    pageIndex: 0,
+    pagePayloads: PAGES.map(() => []),
     firstAt: 0,
     timer: null,
     rawCount: null,
@@ -113,39 +138,102 @@ function newRun(trigger) {
 }
 
 /** Cada lote que a página carregou (content.js). */
-function onBatch(payload, tabId) {
-  if (!run || tabId !== run.tabId) return; // fora de uma coleta (a Shopee rebusca sozinha): ignora
+function onBatch(payload, tabId, pageUrl, endpoint) {
+  // Fora de uma coleta (a Shopee rebusca sozinha) ou lote atrasado de outra página: ignora.
+  if (!run || tabId !== run.tabId || !isCurrentPageUrl(pageUrl)) return;
   const now = Date.now();
+  const page = currentPage();
   run.batches.push(payload);
+  run.pagePayloads[run.pageIndex].push(payload);
+  page.batches++;
+  const path = String(endpoint || '').replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+  if (path && !page.endpoints.includes(path)) page.endpoints.push(path);
   if (!run.firstAt) run.firstAt = now;
-  report(`${run.batches.length} lote(s) de cupons recebido(s)…`);
+  report(`${page.label}: ${page.batches} lote(s) de cupons recebido(s)…`);
   clearTimeout(run.timer);
   const wait = Math.min(MORE_BATCHES_IDLE_MS, Math.max(0, MORE_BATCHES_MAX_MS - (now - run.firstAt)));
-  run.timer = setTimeout(finalizeBatches, wait);
+  run.timer = setTimeout(finishPage, wait);
+}
+
+/** Terminou a página atual: abre a próxima (depois de uma pausa) ou fecha a coleta. */
+async function finishPage() {
+  if (!run) return;
+  clearTimeout(run.timer);
+  await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
+  const done = currentPage();
+  if (done && !done.batches) report(`${done.label}: nenhum cupom carregado em ${PAGE_TIMEOUT_MS / 1000} s`);
+  if (run.pageIndex >= run.pages.length - 1) return finalizeBatches();
+
+  const current = run;
+  const [min, max] = BETWEEN_PAGES_MS;
+  await new Promise((r) => setTimeout(r, min + Math.random() * (max - min)));
+  if (run !== current) return; // a coleta acabou na pausa (ex.: captcha)
+  run.pageIndex++;
+  run.firstAt = 0;
+  const next = currentPage();
+  try {
+    await chrome.tabs.update(run.tabId, { url: next.url });
+  } catch (e) {
+    return finish('ERROR', `não abriu ${next.label}: ${e.message}`);
+  }
+  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
+  report(`carregando ${next.label}…`);
+}
+
+/** "Cupons 3 lotes · Super Ofertas 1 lote · Espaço Tecnologia sem cupons" */
+function pagesSummary(r) {
+  return r.pages
+    .map((p) => `${p.label} ${p.batches ? `${p.batches} lote${p.batches > 1 ? 's' : ''}` : 'sem cupons'}`)
+    .join(' · ');
 }
 
 async function finalizeBatches() {
   if (!run) return;
   const payloads = run.batches.filter((p) => p && typeof p === 'object');
+  if (!payloads.length) {
+    return finish('TIMEOUT', `nenhuma página devolveu cupons (${pagesSummary(run)})`);
+  }
   // Um lote recusado (anti-bot) com outro bom: fica com os bons; todos recusados = bloqueio.
   // A Shopee responde 200 mas com `error` (ex.: 90309999): não é "0 cupons", é bloqueio.
-  const ok = payloads.filter((p) => !p?.error);
+  const isOk = (p) => p && typeof p === 'object' && !p.error;
+  const ok = payloads.filter(isOk);
   if (!ok.length) {
     return finish('BLOCKED', `a Shopee recusou a chamada (error ${payloads[0]?.error ?? '?'})`);
   }
-  const merged = { data: ok.flatMap((p) => (Array.isArray(p?.data) ? p.data : [])) };
+  const merged = { batches: ok };
   await chrome.storage.local.set({
     lastRawVouchers: { at: new Date().toISOString(), batches: payloads.length, payload: merged },
   });
   const rawCount = countRawVouchers(merged);
-  const { coupons, ignored } = analyzeVouchersResponse(merged);
+  // Analisa por página para saber de onde veio cada cupom (só para o painel; não vai à API).
+  const couponsById = new Map();
+  const ignoredById = new Map();
+  run.pages.forEach((page, i) => {
+    const { coupons, ignored } = analyzeVouchersResponse({ batches: run.pagePayloads[i].filter(isOk) });
+    for (const c of coupons) {
+      const prev = couponsById.get(c.externalId);
+      couponsById.set(c.externalId, {
+        ...c,
+        pages: [...(prev?.pages || []), page.label],
+        // Página onde resgatar: a 1ª em que apareceu (a de cupons vem primeiro em PAGES).
+        sourcePage: prev?.sourcePage ?? page.source,
+      });
+    }
+    for (const c of ignored) {
+      const prev = ignoredById.get(c.externalId);
+      ignoredById.set(c.externalId, { ...c, pages: [...(prev?.pages || []), page.label] });
+    }
+  });
+  for (const id of couponsById.keys()) ignoredById.delete(id);
+  const coupons = [...couponsById.values()];
+  const ignored = [...ignoredById.values()];
   await chrome.storage.local.set({ lastCoupons: coupons, lastIgnored: ignored });
   Object.assign(run, { rawCount, coupons, ignored });
 
   if (!coupons.length) {
-    return finish('OK', `nenhum cupom no escopo (${rawCount} na Shopee)`, { lastSentCount: 0 });
+    return finish('OK', `nenhum cupom no escopo (${rawCount} na Shopee) · ${pagesSummary(run)}`, { lastSentCount: 0 });
   }
-  const sent = await sendToBackend(coupons);
+  const sent = await sendToBackend(coupons.map(({ pages, ...c }) => c)); // sourcePage vai junto
   if (!sent.ok) return finish('SEND_ERROR', sent.error);
   const s = sent.body || {};
   run.summary = s;
@@ -153,7 +241,7 @@ async function finalizeBatches() {
     'OK',
     `enviados ${coupons.length} de ${rawCount}: novos ${s.created ?? 0}, atualizados ${
       (s.updated ?? 0) + (s.reactivated ?? 0)
-    }, expirados ${s.expired ?? 0}, ignorados ${s.skipped ?? 0}`,
+    }, expirados ${s.expired ?? 0}, ignorados ${s.skipped ?? 0} · ${pagesSummary(run)}`,
     { lastSentCount: coupons.length },
   );
 }
@@ -163,7 +251,7 @@ async function finish(status, message, extra = {}) {
   if (run) clearTimeout(run.timer);
   run = null;
   if (finished) await saveHistory(finished, status, message).catch((e) => console.warn(TAG, 'histórico', e));
-  await chrome.alarms.clear(RUN_TIMEOUT_ALARM);
+  await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
   const now = new Date().toISOString();
   await setStatus({
     running: false,
@@ -193,6 +281,7 @@ async function saveHistory(r, status, message) {
     status,
     message,
     batches: r.batches.length,
+    pages: r.pages.map(({ label, batches, endpoints }) => ({ label, batches, endpoints })),
     rawCount: r.rawCount,
     couponsCount: r.rawCount == null ? null : r.coupons.length,
     created: r.summary ? s.created ?? 0 : null,
@@ -249,7 +338,7 @@ async function sendToBackend(coupons) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'voucher-batch') {
-    onBatch(msg.payload, sender.tab?.id);
+    onBatch(msg.payload, sender.tab?.id, msg.pageUrl || sender.tab?.url, msg.endpoint);
     return;
   }
   if (msg?.type === 'collect-status') {

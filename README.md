@@ -1,6 +1,7 @@
 # Buboflow — Coletor de Cupons Shopee (extensão Chrome)
 
-Extensão MV3 que lê os cupons da página de cupons da Shopee usando a **sessão já logada no
+Extensão MV3 que lê os cupons das páginas **Cupons** (`/m/cupom-de-desconto`), **Super Ofertas**
+(`/m/super-ofertas`) e **Espaço Tecnologia** (`/m/espaco-tecnologia`) da Shopee usando a **sessão já logada no
 navegador** (IP e Chrome de verdade) e envia para a API do Buboflow
 (`POST /public/coupons/automatic/bulk`, autenticada por `x-site-token`).
 
@@ -14,9 +15,12 @@ Fica em `config.js` (`EVERY_MINUTES` / `FIRST_MINUTE`).
 
 ## Como funciona
 
-- `background.js`: no horário da agenda recarrega a aba de cupons (ou abre uma, fixada). Junta
-  **todos os lotes** de cupons que a página carregar (para após 5 s sem lote novo, no máximo
-  25 s depois do 1º), aplica as regras e envia ao Buboflow (timeout de 20 s).
+- `background.js`: no horário da agenda recarrega a aba de cupons (ou abre uma, fixada). Em
+  cada página junta **todos os lotes** de cupons que ela carregar (para após 5 s sem lote novo,
+  no máximo 25 s depois do 1º; página sem lote em 45 s fica "sem cupons"), espera 3–7 s e abre a
+  próxima página na mesma aba. No fim junta os cupons das 3 páginas (sem repetir), aplica as
+  regras e envia tudo de uma vez ao Buboflow (timeout de 20 s). As páginas ficam em
+  `config.js` (`PAGES`) e nos `matches` do `manifest.json`.
   - Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
     **bloqueio** e nada é enviado.
   - Aba caiu em `/verify/` ou login = **captcha**: o ícone mostra "!" e a coleta não envia.
@@ -40,6 +44,10 @@ Fica em `config.js` (`EVERY_MINUTES` / `FIRST_MINUTE`).
   "produtos selecionados", gift cards e outras categorias.
 - **Esgotado (`EXPIRED`):** `fully_redeemed`, desativado, vencido ou **uso ≥ 99%**.
 - `externalId` = `promotion_id`.
+- `sourcePage` = página em que o cupom estava (`COUPONS`, `SUPER_OFFERS` ou `TECH`; se estiver na
+  de cupons, vale `COUPONS`). No Buboflow, cupom de Super Ofertas / Espaço Tecnologia é
+  resgatado pelo link da própria página, convertido para o afiliado de cada segmento.
+  **Suba o backend antes desta versão da extensão** (a API recusa campo que não conhece).
 
 O último payload cru fica em `chrome.storage` (`lastRawVouchers`), e os cupons enviados e os
 ignorados (com o motivo) em `lastCoupons` / `lastIgnored`.

@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Buboflow - Coletor de Cupons Shopee",
-  "version": "0.2.0",
-  "description": "Lê os cupons da página de cupons da Shopee e envia para o Buboflow (de 5 em 5 min, incluindo 00:01, 09:01, 12:01, 16:01 e 20:01).",
-  "permissions": ["alarms", "storage", "unlimitedStorage", "tabs"],
+  "version": "0.3.0",
+  "description": "Lê os cupons das páginas de cupons, Super Ofertas e Espaço Tecnologia da Shopee e envia para o Buboflow (de 5 em 5 min, incluindo 00:01, 09:01, 12:01, 16:01 e 20:01).",
+  "permissions": [
+    "alarms",
+    "storage",
+    "unlimitedStorage",
+    "tabs"
+  ],
   "host_permissions": [
     "https://shopee.com.br/*",
     "https://*.buboflow.com.br/*",
@@ -20,14 +25,26 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://shopee.com.br/m/cupom-de-desconto*"],
-      "js": ["interceptor.js"],
+      "matches": [
+        "https://shopee.com.br/m/cupom-de-desconto*",
+        "https://shopee.com.br/m/super-ofertas*",
+        "https://shopee.com.br/m/espaco-tecnologia*"
+      ],
+      "js": [
+        "interceptor.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["https://shopee.com.br/m/cupom-de-desconto*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://shopee.com.br/m/cupom-de-desconto*",
+        "https://shopee.com.br/m/super-ofertas*",
+        "https://shopee.com.br/m/espaco-tecnologia*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "world": "ISOLATED"
     }

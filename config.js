@@ -7,8 +7,21 @@ export const DEFAULT_CONFIG = {
   siteToken: '',
 };
 
-// Página de cupons da Shopee que a extensão lê.
-export const COUPONS_URL = 'https://shopee.com.br/m/cupom-de-desconto';
+/**
+ * Páginas da Shopee lidas em cada coleta, nesta ordem, na mesma aba (com uma pausa entre elas).
+ * Todas são "microsites" que carregam cupons; os cupons das páginas são juntados (sem repetir)
+ * e enviados de uma vez. Para parar de ler uma página, é só tirá-la daqui (e do manifest.json).
+ * `source` vai para o Buboflow (`sourcePage`): é por ele que o cupom de Super Ofertas / Espaço
+ * Tecnologia ganha o link de resgate da própria página (convertido para o afiliado do segmento).
+ */
+export const PAGES = [
+  { key: 'cupons', source: 'COUPONS', label: 'Cupons', url: 'https://shopee.com.br/m/cupom-de-desconto' },
+  { key: 'super-ofertas', source: 'SUPER_OFFERS', label: 'Super Ofertas', url: 'https://shopee.com.br/m/super-ofertas' },
+  { key: 'tecnologia', source: 'TECH', label: 'Espaço Tecnologia', url: 'https://shopee.com.br/m/espaco-tecnologia' },
+];
+
+// Primeira página (a aba da coleta abre nela).
+export const COUPONS_URL = PAGES[0].url;
 
 /**
  * Agenda (horário de Brasília): de 5 em 5 minutos a partir do minuto 1 (:01, :06, :11, :16…).

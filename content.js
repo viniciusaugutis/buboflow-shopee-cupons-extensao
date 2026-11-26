@@ -1,4 +1,4 @@
-// Roda no ISOLATED world da página de cupons: repassa ao background CADA lote de cupons que a
+// Roda no ISOLATED world das páginas de cupons (config.js → PAGES): repassa ao background CADA lote de cupons que a
 // própria página carrega (capturado pelo interceptor.js) e rola a página um pouco.
 //
 // Fonte: a página chama POST /api/v1/microsite/get_vouchers_by_collections (com cabeçalhos
@@ -11,9 +11,14 @@
   window.addEventListener('message', (event) => {
     const data = event.data;
     if (!data || data.source !== 'bubo-cupons' || data.type !== 'voucher-response') return;
-    if (!/get_vouchers_by_collections/.test(data.url || '')) return;
-    // O background decide se o lote é de uma coleta em andamento (senão ignora).
-    chrome.runtime.sendMessage({ type: 'voucher-batch', payload: data.payload }).catch(() => {});
+    // A página de cupons usa get_vouchers_by_collections; Super Ofertas e Espaço Tecnologia
+    // podem buscar os cupons por outra chamada, então vale qualquer resposta com cupom dentro.
+    const known = /get_vouchers_by_collections/.test(data.url || '');
+    if (!known && !JSON.stringify(data.payload ?? '').includes('"voucher_identifier"')) return;
+    // O background decide se o lote é da página/coleta em andamento (senão ignora).
+    chrome.runtime
+      .sendMessage({ type: 'voucher-batch', payload: data.payload, endpoint: data.url, pageUrl: location.href })
+      .catch(() => {});
   });
 
   /**

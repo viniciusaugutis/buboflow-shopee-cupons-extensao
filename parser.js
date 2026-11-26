@@ -1,5 +1,5 @@
 /**
- * Converte a resposta de POST /api/v1/microsite/get_vouchers_by_collections (Shopee) na lista
+ * Converte as respostas de cupons das páginas da Shopee (config.js → PAGES) na lista
  * de cupons que a API do Buboflow recebe (POST /public/coupons/automatic/bulk).
  *
  * MESMAS REGRAS do buboflow-shopee-cupons (src/shopee/voucher.parser.ts) — ao mudar uma, mude
@@ -21,14 +21,31 @@ const MONEY_UNIT = 100000;
  */
 const SOLD_OUT_PERCENTAGE_USED = 99;
 
+/**
+ * Todos os cupons da resposta. A página de cupons devolve data[].vouchers[].voucher, mas Super
+ * Ofertas / Espaço Tecnologia podem usar outra chamada com outro formato: por isso procura em
+ * qualquer lugar da resposta um item { voucher: { voucher_identifier } } ou o próprio voucher
+ * ({ voucher_identifier, reward_info }). (Diferente do servidor, que só lê a página de cupons.)
+ */
 function collectVoucherEntries(payload) {
-  const collections = Array.isArray(payload?.data) ? payload.data : [];
   const entries = [];
-  for (const col of collections) {
-    for (const item of col?.vouchers || []) {
-      if (item?.voucher) entries.push(item);
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 10) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
     }
-  }
+    if (node.voucher && typeof node.voucher === 'object' && node.voucher.voucher_identifier) {
+      entries.push(node);
+      return;
+    }
+    if (node.voucher_identifier && node.reward_info) {
+      entries.push({ voucher: node });
+      return;
+    }
+    for (const key of Object.keys(node)) walk(node[key], depth + 1);
+  };
+  walk(payload, 0);
   return entries;
 }
 
