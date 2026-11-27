@@ -8,6 +8,12 @@
 (() => {
   const TAG = '[bubo-cupons]';
 
+  // A coleta pede para trocar de página (navegador de celular que ignora o tabs.update).
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type !== 'bubo-navigate' || !/^https:\/\/shopee\.com\.br\//.test(msg.url || '')) return;
+    location.assign(msg.url);
+  });
+
   window.addEventListener('message', (event) => {
     const data = event.data;
     if (!data || data.source !== 'bubo-cupons' || data.type !== 'voucher-response') return;

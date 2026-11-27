@@ -7,7 +7,7 @@ import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
  * 1. No horário da agenda (config.js), recarrega a aba de cupons (ou abre uma, fixada).
  * 2. O content script repassa CADA lote de cupons que a página carrega.
  * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s); página sem nenhum
- *    lote em 15 s fica "sem cupons" e a coleta segue.
+ *    lote em 10 s fica "sem cupons" e a coleta segue.
  * 4. Pausa de 3–7 s e abre a próxima página (config.js → PAGES) na mesma aba: Cupons,
  *    Super Ofertas e Espaço Tecnologia. Repete 3 e 4 até a última.
  * 5. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
@@ -32,11 +32,11 @@ const MORE_BATCHES_IDLE_MS = 5_000;
 /** …ou este limite total depois do 1º lote. */
 const MORE_BATCHES_MAX_MS = 25_000;
 /**
- * Página sem nenhum lote em 15 s = sem cupons (segue para a próxima). A Shopee manda o 1º lote
+ * Página sem nenhum lote em 10 s = sem cupons (segue para a próxima). A Shopee manda o 1º lote
  * poucos segundos depois de abrir a página. O alarme de reserva do Chrome tem mínimo de 30 s,
- * então quem conta os 15 s é o timer em memória (a extensão fica acordada durante a coleta).
+ * então quem conta os 10 s é o timer em memória (a extensão fica acordada durante a coleta).
  */
-const PAGE_TIMEOUT_MS = 15_000;
+const PAGE_TIMEOUT_MS = 10_000;
 /** Pausa entre uma página e a próxima (como quem navega). */
 const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
@@ -137,23 +137,7 @@ async function runCollection(trigger) {
   startKeepAlive();
   await chrome.alarms.create(RUN_MAX_ALARM, { when: Date.now() + RUN_MAX_MS });
   try {
-    const tabs = await chrome.tabs.query({ url: COUPONS_URL + '*' });
-    if (tabs.length) {
-      // Aba já nos cupons: só recarrega, como quem deixou a aba aberta e atualiza.
-      run.tabId = tabs[0].id;
-      await chrome.tabs.reload(run.tabId);
-    } else {
-      // Aba nossa parada em captcha/login/outra página da Shopee: volta para os cupons nela.
-      const { collectorTabId } = await chrome.storage.local.get('collectorTabId');
-      const existing = collectorTabId ? await chrome.tabs.get(collectorTabId).catch(() => null) : null;
-      if (existing) {
-        run.tabId = existing.id;
-        await chrome.tabs.update(run.tabId, { url: COUPONS_URL });
-      } else {
-        const tab = await chrome.tabs.create({ url: COUPONS_URL, active: false, pinned: true });
-        run.tabId = tab.id;
-      }
-    }
+    run.tabId = await openCollectorTab(COUPONS_URL);
   } catch (e) {
     await finish('ERROR', `não abriu a aba da Shopee: ${e.message}`);
     return { ok: false, reason: 'tab' };
@@ -167,6 +151,81 @@ async function runCollection(trigger) {
 
 function currentPage() {
   return run?.pages[run.pageIndex];
+}
+
+// ------------------------------------------------------------------ aba
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pathOf = (url) => {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+};
+const samePage = (a, b) => !!a && pathOf(a) === pathOf(b);
+
+/**
+ * Aba da coleta: a que já está nos cupons; senão a guardada; senão qualquer aba numa das
+ * páginas (config.js → PAGES). No celular (ex.: Yandex) o navegador descarrega a aba em segundo
+ * plano e ela volta com OUTRO id — o guardado não existe mais e a aba ficava parada na última
+ * página da coleta anterior.
+ */
+async function findCollectorTab() {
+  const tabs = await chrome.tabs.query({ url: PAGES.map((p) => `${p.url}*`) }).catch(() => []);
+  const onCoupons = tabs.find((t) => samePage(t.url, COUPONS_URL));
+  if (onCoupons) return onCoupons;
+  const { collectorTabId } = await chrome.storage.local.get('collectorTabId');
+  const saved = collectorTabId ? await chrome.tabs.get(collectorTabId).catch(() => null) : null;
+  return saved ?? tabs[0] ?? null;
+}
+
+/** Abre `url` na aba da coleta (achada ou nova); devolve o id da aba. */
+async function openCollectorTab(url) {
+  const tab = await findCollectorTab();
+  if (tab) {
+    try {
+      await navigateTab(tab.id, url);
+      return tab.id;
+    } catch (e) {
+      console.warn(TAG, `aba ${tab.id} não abriu ${url} (${e.message}): abrindo outra`);
+    }
+  }
+  try {
+    return (await chrome.tabs.create({ url, active: false, pinned: true })).id;
+  } catch {
+    // Navegador de celular sem aba fixada.
+    return (await chrome.tabs.create({ url, active: false })).id;
+  }
+}
+
+/**
+ * Leva a aba para `url` (já nela: recarrega) e confere se foi. Alguns navegadores de celular
+ * ignoram o tabs.update numa aba em segundo plano: aí pede para a própria página navegar
+ * (content.js). Não foi de jeito nenhum: erro.
+ */
+async function navigateTab(tabId, url) {
+  const tab = await chrome.tabs.get(tabId);
+  if (samePage(tab.pendingUrl || tab.url, url)) {
+    await chrome.tabs.reload(tabId);
+    return;
+  }
+  await chrome.tabs.update(tabId, { url });
+  if (await landedOn(tabId, url)) return;
+  await chrome.tabs.sendMessage(tabId, { type: 'bubo-navigate', url }).catch(() => {});
+  if (await landedOn(tabId, url)) return;
+  throw new Error('a aba não trocou de página');
+}
+
+/** A aba chegou (ou está indo) para `url` em até 5 s? */
+async function landedOn(tabId, url, ms = 5_000) {
+  for (let waited = 0; waited < ms; waited += 500) {
+    await sleep(500);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return false;
+    if (samePage(tab.pendingUrl || tab.url, url)) return true;
+  }
+  return false;
 }
 
 /** URL da aba é da página em andamento? (lote atrasado da página anterior não conta) */
@@ -238,7 +297,7 @@ async function finishPage() {
   run.firstAt = 0;
   const next = currentPage();
   try {
-    await chrome.tabs.update(run.tabId, { url: next.url });
+    await navigateTab(run.tabId, next.url);
   } catch (e) {
     return finish('ERROR', `não abriu ${next.label}: ${e.message}`);
   }
