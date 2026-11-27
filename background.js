@@ -7,7 +7,7 @@ import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
  * 1. No horário da agenda (config.js), recarrega a aba de cupons (ou abre uma, fixada).
  * 2. O content script repassa CADA lote de cupons que a página carrega.
  * 3. Depois do 1º lote, espera ficar 5 s sem lote novo (no máximo 25 s); página sem nenhum
- *    lote em 10 s fica "sem cupons" e a coleta segue.
+ *    lote 10 s depois de carregar (no máximo 45 s carregando) fica "sem cupons" e a coleta segue.
  * 4. Pausa de 3–7 s e abre a próxima página (config.js → PAGES) na mesma aba: Cupons,
  *    Super Ofertas e Espaço Tecnologia. Repete 3 e 4 até a última.
  * 5. Lote com `error` (ex.: 90309999) = recusado pelo anti-bot; se todos vierem assim é
@@ -32,11 +32,14 @@ const MORE_BATCHES_IDLE_MS = 5_000;
 /** …ou este limite total depois do 1º lote. */
 const MORE_BATCHES_MAX_MS = 25_000;
 /**
- * Página sem nenhum lote em 10 s = sem cupons (segue para a próxima). A Shopee manda o 1º lote
- * poucos segundos depois de abrir a página. O alarme de reserva do Chrome tem mínimo de 30 s,
- * então quem conta os 10 s é o timer em memória (a extensão fica acordada durante a coleta).
+ * Página sem nenhum lote em 10 s DEPOIS DE CARREGAR = sem cupons (segue para a próxima). Conta
+ * do fim do carregamento, não da abertura: no celular (ex.: Yandex, rede móvel) a página demora
+ * mais para carregar e os 10 s acabavam antes do 1º lote — a coleta dava "timeout" nas 3.
+ * Enquanto não termina de carregar, espera no máximo PAGE_LOAD_MAX_MS. O alarme de reserva do
+ * Chrome tem mínimo de 30 s, então quem conta é o timer em memória (a extensão fica acordada).
  */
 const PAGE_TIMEOUT_MS = 10_000;
+const PAGE_LOAD_MAX_MS = 45_000;
 /** Pausa entre uma página e a próxima (como quem navega). */
 const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
@@ -116,14 +119,15 @@ function stopKeepAlive() {
 }
 
 /** Tempo da página: em memória (preciso) e por alarme (se o service worker reiniciar). */
-async function startPageTimeout() {
+// Já carregou (ex.: carregou enquanto a troca de página era conferida): só os 10 s.
+async function startPageTimeout(ms = currentPage()?.loaded ? PAGE_TIMEOUT_MS : PAGE_LOAD_MAX_MS) {
   clearTimeout(run.pageTimer);
   const current = run;
   const pageIndex = run.pageIndex;
   run.pageTimer = setTimeout(() => {
     if (run === current && run.pageIndex === pageIndex && !currentPage()?.batches) finishPage();
-  }, PAGE_TIMEOUT_MS);
-  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + PAGE_TIMEOUT_MS });
+  }, ms);
+  await chrome.alarms.create(PAGE_TIMEOUT_ALARM, { when: Date.now() + ms });
 }
 
 // ------------------------------------------------------------------ coleta
@@ -184,6 +188,8 @@ async function findCollectorTab() {
 async function openCollectorTab(url) {
   const tab = await findCollectorTab();
   if (tab) {
+    // Antes de navegar: o "terminou de carregar" da aba pode chegar antes da troca ser conferida.
+    if (run) run.tabId = tab.id;
     try {
       await navigateTab(tab.id, url);
       return tab.id;
@@ -191,12 +197,15 @@ async function openCollectorTab(url) {
       console.warn(TAG, `aba ${tab.id} não abriu ${url} (${e.message}): abrindo outra`);
     }
   }
+  let created;
   try {
-    return (await chrome.tabs.create({ url, active: false, pinned: true })).id;
+    created = await chrome.tabs.create({ url, active: false, pinned: true });
   } catch {
     // Navegador de celular sem aba fixada.
-    return (await chrome.tabs.create({ url, active: false })).id;
+    created = await chrome.tabs.create({ url, active: false });
   }
+  if (run) run.tabId = created.id;
+  return created.id;
 }
 
 /**
@@ -286,7 +295,13 @@ async function finishPage() {
   clearTimeout(run.pageTimer);
   await chrome.alarms.clear(PAGE_TIMEOUT_ALARM);
   const done = currentPage();
-  if (done && !done.batches) report(`${done.label}: nenhum cupom carregado em ${PAGE_TIMEOUT_MS / 1000} s`);
+  if (done && !done.batches) {
+    report(
+      done.loaded
+        ? `${done.label}: nenhum cupom ${PAGE_TIMEOUT_MS / 1000} s depois de carregar`
+        : `${done.label}: a página não terminou de carregar em ${PAGE_LOAD_MAX_MS / 1000} s`,
+    );
+  }
   if (run.pageIndex >= run.pages.length - 1) return finalizeBatches();
 
   const current = run;
@@ -433,10 +448,18 @@ async function saveHistory(r, status, message) {
 }
 
 // Página da coleta caiu em captcha/login: avisa (a pessoa resolve na própria aba).
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (!run || tabId !== run.tabId || !changeInfo.url) return;
-  if (CAPTCHA_URL.test(changeInfo.url)) {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!run || tabId !== run.tabId) return;
+  if (changeInfo.url && CAPTCHA_URL.test(changeInfo.url)) {
     finish('CAPTCHA', 'a Shopee pediu captcha/login: resolva na aba da Shopee e clique em "Coletar agora"');
+    return;
+  }
+  // Página da coleta terminou de carregar: daqui a 10 s sem lote, ela fica "sem cupons".
+  const page = currentPage();
+  if (changeInfo.status === 'complete' && page && !page.loaded && !page.batches && !run.finalizing) {
+    if (!isCurrentPageUrl(tab?.url || changeInfo.url)) return;
+    page.loaded = true;
+    startPageTimeout(PAGE_TIMEOUT_MS);
   }
 });
 

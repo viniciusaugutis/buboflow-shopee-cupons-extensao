@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Buboflow - Coletor de Cupons Shopee",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Lê os cupons das páginas de cupons, Super Ofertas e Espaço Tecnologia da Shopee e envia para o Buboflow (de 5 em 5 min, incluindo 00:01, 09:01, 12:01, 16:01 e 20:01).",
   "permissions": [
     "alarms",
