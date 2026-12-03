@@ -16,8 +16,8 @@ Fica em `config.js` (`EVERY_MINUTES` / `FIRST_MINUTE`).
 ## Como funciona
 
 - `background.js`: no horário da agenda recarrega a aba de cupons (ou abre uma, fixada). Em
-  cada página junta **todos os lotes** de cupons que ela carregar (para após 5 s sem lote novo,
-  no máximo 25 s depois do 1º; página sem lote 10 s depois de carregar (ou que não carrega em 45 s) fica "sem cupons"), espera 3–7 s e abre a
+  cada página junta **todos os lotes** de cupons que ela carregar (para após 8 s sem lote novo,
+  no máximo 25 s depois do 1º; página sem lote 25 s depois de carregar (ou que não carrega em 75 s) fica "sem cupons"), espera 3–7 s e abre a
   próxima página na mesma aba. No fim junta os cupons das 3 páginas (sem repetir), aplica as
   regras e envia tudo de uma vez ao Buboflow (timeout de 20 s). As páginas ficam em
   `config.js` (`PAGES`) e nos `matches` do `manifest.json`.
