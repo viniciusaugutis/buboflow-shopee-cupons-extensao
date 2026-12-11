@@ -1,4 +1,10 @@
-import { SCHEDULE_LABEL, getConfig } from './config.js';
+import {
+  MAX_CAPTCHA_ALERTS,
+  getConfig,
+  parseFixedTimes,
+  parseIntervalMinutes,
+  scheduleLabel,
+} from './config.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -15,12 +21,25 @@ async function load() {
   const config = await getConfig();
   $('backendUrl').value = config.backendUrl;
   $('siteToken').value = config.siteToken;
-  $('schedule').textContent = `Agenda (Brasília): ${SCHEDULE_LABEL}.`;
+  $('deviceName').value = config.deviceName;
+  $('fixedTimes').value = config.fixedTimes;
+  $('intervalMinutes').value = config.intervalMinutes;
+  $('schedule').textContent = `Agenda (Brasília): ${scheduleLabel(config)}.`;
   renderStatus();
 }
 
+/** Depois de salvar, segura a mensagem por um tempo (o reagendamento muda o status na hora). */
+let holdMessageUntil = 0;
+
 async function renderStatus() {
-  const { status, lastIgnored, lastCoupons } = await chrome.storage.local.get(['status', 'lastIgnored', 'lastCoupons']);
+  if (Date.now() < holdMessageUntil) return;
+  $('status').classList.remove('error');
+  const { status, lastIgnored, lastCoupons, captcha } = await chrome.storage.local.get([
+    'status',
+    'lastIgnored',
+    'lastCoupons',
+    'captcha',
+  ]);
   if (!status) {
     $('status').textContent = 'Sem coletas ainda.';
     return;
@@ -33,8 +52,20 @@ async function renderStatus() {
     Array.isArray(lastCoupons) && `Cupons pegos: ${lastCoupons.length} · ignorados: ${(lastIgnored || []).length} (detalhes no painel)`,
     status.lastSuccessAt && `Último OK: ${fmt(status.lastSuccessAt)}`,
     status.nextRunAt && `Próxima coleta: ${fmt(status.nextRunAt)}`,
+    ...captchaLines(captcha),
   ].filter(Boolean);
   $('status').textContent = lines.join('\n') || '—';
+}
+
+/** Pausa por captcha e alertas por e-mail (zera quando a coleta volta a dar OK). */
+function captchaLines(captcha) {
+  if (!captcha?.failures) return [];
+  const paused = captcha.pausedUntil && Date.parse(captcha.pausedUntil) > Date.now();
+  return [
+    paused && `Agendadas pausadas por captcha até ${fmt(captcha.pausedUntil)} ("Coletar agora" ignora a pausa)`,
+    `Alertas por e-mail: ${captcha.alertsSent || 0}/${MAX_CAPTCHA_ALERTS} enviados`,
+    captcha.lastAlertError && `Último alerta não saiu: ${captcha.lastAlertError}`,
+  ];
 }
 
 function fmt(iso) {
@@ -46,13 +77,38 @@ function fmt(iso) {
 }
 
 $('save').addEventListener('click', async () => {
+  const fixed = parseFixedTimes($('fixedTimes').value);
+  const interval = parseIntervalMinutes($('intervalMinutes').value.trim() === '' ? NaN : $('intervalMinutes').value);
+  const errors = [
+    fixed.invalid.length && `Horário inválido: ${fixed.invalid.join(', ')} (use HH:MM, ex.: 09:01).`,
+    interval == null && 'Intervalo inválido: use um número inteiro de 0 a 1440.',
+    interval === 0 && !fixed.minutes.length && 'Agenda vazia: informe um intervalo ou ao menos um horário fixo.',
+  ].filter(Boolean);
+  if (errors.length) {
+    holdMessageUntil = Date.now() + 4000;
+    $('status').classList.add('error');
+    $('status').textContent = errors.join('\n');
+    return;
+  }
+  $('status').classList.remove('error');
   const config = {
     backendUrl: $('backendUrl').value.trim(),
     siteToken: $('siteToken').value.trim(),
+    deviceName: $('deviceName').value.trim(),
+    // Salva normalizado (ordenado, sem repetidos): é o que a agenda usa.
+    fixedTimes: fixed.minutes
+      .map((m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`)
+      .join(','),
+    intervalMinutes: interval,
   };
+  holdMessageUntil = Date.now() + 2500;
   await chrome.storage.local.set({ config });
-  $('status').textContent = 'Configuração salva.';
-  setTimeout(renderStatus, 1500);
+  $('fixedTimes').value = config.fixedTimes;
+  $('schedule').textContent = `Agenda (Brasília): ${scheduleLabel(config)}.`;
+  $('status').textContent = config.deviceName
+    ? 'Configuração salva.'
+    : 'Configuração salva. Dica: dê um nome ao dispositivo para saber de onde veio o alerta.';
+  setTimeout(renderStatus, 2600);
 });
 
 $('runNow').addEventListener('click', async () => {
@@ -62,7 +118,7 @@ $('runNow').addEventListener('click', async () => {
 
 // Atualiza enquanto o popup está aberto (a coleta leva ~10–40 s).
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.status || changes.lastIgnored) renderStatus();
+  if (changes.status || changes.lastIgnored || changes.captcha) renderStatus();
 });
 
 // Painel com os cupons pegos/ignorados e o histórico (reaproveita a aba se já estiver aberta).

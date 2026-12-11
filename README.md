@@ -9,9 +9,28 @@ Mesmas regras do `buboflow-shopee-cupons` (coletor de servidor): ao mudar uma, m
 
 ## Agenda
 
-Horário de Brasília, **de 5 em 5 minutos a partir do minuto 1** (:01, :06, :11, :16…). Isso já
-inclui os horários em que a Shopee costuma soltar cupons: 00:01, 09:01, 12:01, 16:01 e 20:01.
-Fica em `config.js` (`EVERY_MINUTES` / `FIRST_MINUTE`).
+Horário de Brasília, configurável no **popup**:
+
+- **Horários fixos**: `HH:MM` separados por vírgula. Padrão `00:01,09:01,12:01,16:01,20:01`
+  (quando a Shopee costuma soltar cupons).
+- **Intervalo**: de X em X minutos, contando a partir de 00:01. Padrão `5` (:01, :06, :11…).
+  `0` = só os horários fixos.
+
+As coletas agendadas começam 0–20 s depois do horário (não sempre no segundo exato).
+Os padrões ficam em `config.js` (`DEFAULT_CONFIG`).
+
+## Captcha: pausa e alerta por e-mail
+
+Quando a coleta cai em captcha/login ou bloqueio:
+
+- As coletas **agendadas pausam** (15 min, depois 30 min, depois 60 min a cada nova falha), em vez
+  de insistir no captcha aberto a cada 5 min. "Coletar agora" ignora a pausa.
+- Sai um **e-mail de alerta** pelo backend (`POST /public/coupons/automatic/alert`, mesmo token),
+  com o **nome do dispositivo** (popup) no assunto e no texto. No máximo **3 alertas** por ocorrência.
+- Uma coleta **OK zera** a pausa e a contagem: se o captcha voltar, saem mais 3 alertas.
+
+Destinatários e SMTP ficam no `.env` do backend: `COUPON_EXTENSION_ALERT_EMAILS` (separados por
+vírgula) e `SMTP_*`. Alerta que o backend não conseguiu enviar não conta (aparece no popup).
 
 ## Como funciona
 

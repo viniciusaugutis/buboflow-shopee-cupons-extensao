@@ -14,6 +14,8 @@
       .row button { flex: 1; }
       .status { margin-top: 12px; padding: 8px; background: rgba(127,127,127,.12); border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
       .muted { opacity: .7; font-size: 12px; }
+      .hint { margin: 2px 0 0; }
+      .error { color: #d93025; }
     </style>
   </head>
   <body>
@@ -24,6 +26,18 @@
 
     <label for="siteToken">Token (x-site-token)</label>
     <input id="siteToken" type="password" placeholder="BUBOFLOW_SITE_TOKEN" />
+
+    <label for="deviceName">Nome deste dispositivo</label>
+    <input id="deviceName" type="text" maxlength="80" placeholder="ex.: PC escritório" />
+    <p class="muted hint">Vai no assunto e no texto do e-mail de alerta de captcha.</p>
+
+    <label for="fixedTimes">Horários fixos (Brasília)</label>
+    <input id="fixedTimes" type="text" placeholder="00:01,09:01,12:01,16:01,20:01" />
+    <p class="muted hint">HH:MM separados por vírgula. Vazio = sem horários fixos.</p>
+
+    <label for="intervalMinutes">Coletar de quantos em quantos minutos</label>
+    <input id="intervalMinutes" type="number" min="0" max="1440" step="1" placeholder="5" />
+    <p class="muted hint">Conta a partir de 00:01 (5 → :01, :06, :11…). 0 = só os horários fixos.</p>
 
     <div class="row">
       <button id="save">Salvar</button>

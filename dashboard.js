@@ -1,4 +1,4 @@
-import { SCHEDULE_LABEL } from './config.js';
+import { getConfig, scheduleLabel } from './config.js';
 
 // Painel da extensão: mesmo layout do painel do buboflow-shopee-cupons, lendo o histórico que
 // o background guarda em chrome.storage.local (`history`).
@@ -51,7 +51,7 @@ async function render() {
   $('cLastOk').textContent = fmtTime(status.lastSuccessAt);
   $('cLastOkHint').textContent = status.lastSuccessAt ? fmtDate(status.lastSuccessAt) : '';
   $('cNext').textContent = fmtTime(status.nextRunAt);
-  $('cSchedule').textContent = SCHEDULE_LABEL;
+  getConfig().then((config) => ($('cSchedule').textContent = scheduleLabel(config)));
 
   const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
   const last24 = history.filter((h) => Date.parse(h.startedAt) >= dayAgo);
