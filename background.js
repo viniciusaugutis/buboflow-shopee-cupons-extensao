@@ -1,4 +1,12 @@
-import { COUPONS_URL, PAGES, getConfig, nextRunAt } from './config.js';
+import {
+  CAPTCHA_BACKOFF_MINUTES,
+  COUPONS_URL,
+  MAX_CAPTCHA_ALERTS,
+  PAGES,
+  alertUrlFrom,
+  getConfig,
+  nextRunAt,
+} from './config.js';
 import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
 
 /**
@@ -16,6 +24,10 @@ import { analyzeVouchersResponse, countRawVouchers } from './parser.js';
  *    envia tudo de uma vez para o Buboflow (timeout de 20 s).
  *
  * Coleta que falha NÃO envia nada: o backend só altera os cupons que vêm no lote.
+ *
+ * Captcha/bloqueio: as coletas agendadas pausam (15 min, 30 min, depois 60 min) em vez de
+ * insistir a cada 5 min no captcha aberto, e um e-mail de alerta sai pelo backend (no máximo
+ * MAX_CAPTCHA_ALERTS por ocorrência). Coleta OK zera a pausa e a contagem de alertas.
  *
  * Página sem nenhum cupom não trava a coleta: o Chrome suspende o service worker depois de
  * ~30 s sem eventos (e a página sem cupons não manda nenhum), então durante a coleta ele é
@@ -45,6 +57,8 @@ const PAGE_LOAD_MAX_MS = 75_000;
 /** Pausa entre uma página e a próxima (como quem navega). */
 const BETWEEN_PAGES_MS = [3_000, 7_000];
 const POST_TIMEOUT_MS = 20_000;
+/** Atraso aleatório no início das coletas agendadas. */
+const SCHEDULE_JITTER_MS = 20_000;
 /** Limite total da coleta (3 páginas no pior caso ≈ 4 min): passou, envia o que já tiver. */
 const RUN_MAX_MS = 4.5 * 60_000;
 const RUN_MAX_ALARM = 'coleta-limite';
@@ -88,15 +102,33 @@ async function recoverLostRun() {
 }
 
 async function scheduleNext() {
-  const when = nextRunAt();
+  const when = nextRunAt(await getConfig());
+  await chrome.alarms.clear(ALARM_NAME);
+  if (when == null) {
+    await setStatus({ nextRunAt: null });
+    console.debug(TAG, 'agenda vazia: só "Coletar agora"');
+    return;
+  }
   await chrome.alarms.create(ALARM_NAME, { when });
   await setStatus({ nextRunAt: new Date(when).toISOString() });
   console.debug(TAG, 'próxima coleta', new Date(when).toLocaleString('pt-BR'));
 }
 
+// Agenda mudou no popup: refaz o próximo horário na hora.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.config) scheduleNext();
+});
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_NAME) {
     await scheduleNext(); // agenda a próxima antes: uma coleta que falhe não para a agenda
+    const { captcha } = await chrome.storage.local.get('captcha');
+    if (captcha?.pausedUntil && Date.parse(captcha.pausedUntil) > Date.now()) {
+      console.debug(TAG, `coleta agendada pulada: pausa por captcha até ${captcha.pausedUntil}`);
+      return;
+    }
+    // Começa 0–20 s depois do horário: sempre no segundo exato tem cara de robô.
+    await sleep(Math.random() * SCHEDULE_JITTER_MS);
     runCollection('agendada');
   }
   if (alarm.name === PAGE_TIMEOUT_ALARM) {
@@ -418,6 +450,74 @@ async function finish(status, message, extra = {}) {
   await chrome.action.setBadgeText({ text: badge });
   if (badge) await chrome.action.setBadgeBackgroundColor({ color: badge === '!' ? '#d93025' : '#f29900' });
   console.debug(TAG, status, message);
+  await updateCaptchaState(status, message).catch((e) => console.warn(TAG, 'alerta de captcha', e));
+}
+
+// ------------------------------------------------------------------ captcha: pausa e alerta
+
+/**
+ * Estado em `captcha` (storage): falhas seguidas, pausa das agendadas e alertas enviados.
+ * Captcha/bloqueio: pausa crescente (CAPTCHA_BACKOFF_MINUTES) e um e-mail, até
+ * MAX_CAPTCHA_ALERTS. OK: zera tudo (a próxima ocorrência manda os alertas de novo).
+ * Outros erros (timeout, envio) não mexem nesse estado.
+ */
+async function updateCaptchaState(status, message) {
+  const { captcha: prev = {} } = await chrome.storage.local.get('captcha');
+  if (status === 'OK') {
+    if (prev.failures || prev.alertsSent || prev.pausedUntil) {
+      await chrome.storage.local.set({ captcha: { failures: 0, alertsSent: 0, pausedUntil: null } });
+      console.debug(TAG, 'coleta OK: pausa e alertas de captcha zerados');
+    }
+    return;
+  }
+  if (status !== 'CAPTCHA' && status !== 'BLOCKED') return;
+
+  const failures = (prev.failures || 0) + 1;
+  const pauseMin = CAPTCHA_BACKOFF_MINUTES[Math.min(failures, CAPTCHA_BACKOFF_MINUTES.length) - 1];
+  const next = {
+    failures,
+    alertsSent: prev.alertsSent || 0,
+    pausedUntil: new Date(Date.now() + pauseMin * 60_000).toISOString(),
+    lastAlertError: null,
+  };
+  if (next.alertsSent < MAX_CAPTCHA_ALERTS) {
+    const sent = await sendCaptchaAlert(status, message, next.alertsSent + 1);
+    if (sent.ok) next.alertsSent++;
+    else next.lastAlertError = sent.error;
+  }
+  await chrome.storage.local.set({ captcha: next });
+  console.debug(TAG, `captcha #${failures}: agendadas pausadas por ${pauseMin} min; alertas ${next.alertsSent}/${MAX_CAPTCHA_ALERTS}`);
+}
+
+/** Pede ao backend o e-mail de alerta (o SMTP e os destinatários ficam lá). */
+async function sendCaptchaAlert(status, message, alertNumber) {
+  const config = await getConfig();
+  const url = alertUrlFrom(config.backendUrl);
+  if (!config.siteToken || !url) return { ok: false, error: 'URL do backend ou token não configurados' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-site-token': config.siteToken },
+      body: JSON.stringify({
+        deviceName: config.deviceName?.trim() || 'dispositivo sem nome',
+        status,
+        message: String(message || '').slice(0, 500),
+        alertNumber,
+        maxAlerts: MAX_CAPTCHA_ALERTS,
+      }),
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: `API respondeu ${res.status}` };
+    if (!body.sent) return { ok: false, error: 'o backend não enviou o e-mail (veja COUPON_EXTENSION_ALERT_EMAILS / SMTP)' };
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.name === 'AbortError' ? 'API não respondeu' : `falha de rede: ${e.message}` };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Uma linha do histórico (mesmos campos do painel do buboflow-shopee-cupons). */
